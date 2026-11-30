@@ -84,9 +84,27 @@ BEGIN:
 // getStructFieldOKInternal traverses a struct to retrieve a specific field denoted by the provided namespace and
 // returns the field, field kind and whether is was successful in retrieving the field at all.
 //
+// When base is valid the same traversal is performed against the baseline record: a field that was
+// not submitted during a partial validation (absent from v.includeExclude) is resolved from the
+// baseline instead of the zero value in val. baseStructNs is the absolute struct namespace of val
+// and is used to build the includeExclude lookup keys.
+//
 // NOTE: when not successful ok will be false, this can happen when a nested struct is nil and so the field
 // could not be retrieved because it didn't exist.
-func (v *validate) getStructFieldOKInternal(val reflect.Value, namespace string) (current reflect.Value, kind reflect.Kind, nullable bool, found bool) {
+func (v *validate) getStructFieldOKInternal(val, base reflect.Value, baseStructNs []byte, namespace string) (current reflect.Value, kind reflect.Kind, nullable bool, found bool) {
+	var (
+		baseCurrent = base
+		baseKind    reflect.Kind
+		baseNs      []byte
+		key         []byte
+		useBaseline = v.hasBaseline && base.IsValid()
+	)
+
+	if useBaseline {
+		baseCurrent, baseKind, _ = v.ExtractType(base)
+		baseNs = trimTrailingSeparator(append(baseNs, baseStructNs...))
+	}
+
 BEGIN:
 	current, kind, nullable = v.ExtractType(val)
 	if kind == reflect.Invalid {
@@ -94,6 +112,9 @@ BEGIN:
 	}
 
 	if namespace == "" {
+		if useBaseline && !v.fieldWasSubmitted(key) {
+			return v.getBaselineFieldOK(baseCurrent)
+		}
 		found = true
 		return
 	}
@@ -125,6 +146,19 @@ BEGIN:
 				ns = namespace[bracketIdx:]
 			}
 
+			if useBaseline {
+				key = appendNamespaceKey(baseNs, fld)
+				if v.fieldWasSubmitted(key) {
+					useBaseline = false
+				} else if baseKind == reflect.Struct && baseCurrent.IsValid() {
+					baseCurrent = baseCurrent.FieldByName(fld)
+					baseCurrent, baseKind, _ = v.ExtractType(baseCurrent)
+					baseNs = key
+				} else {
+					useBaseline = false
+				}
+			}
+
 			val = current.FieldByName(fld)
 			namespace = ns
 			goto BEGIN
@@ -148,6 +182,20 @@ BEGIN:
 			}
 		}
 
+		if useBaseline {
+			segment := namespace[:idx2+1]
+			key = appendNamespaceKey(baseNs, segment)
+			if v.fieldWasSubmitted(key) {
+				useBaseline = false
+			} else if (baseKind == reflect.Slice || baseKind == reflect.Array) && baseCurrent.IsValid() && arrIdx < baseCurrent.Len() {
+				baseCurrent = baseCurrent.Index(arrIdx)
+				baseCurrent, baseKind, _ = v.ExtractType(baseCurrent)
+				baseNs = key
+			} else {
+				useBaseline = false
+			}
+		}
+
 		val = current.Index(arrIdx)
 		namespace = namespace[startIdx:]
 		goto BEGIN
@@ -164,77 +212,90 @@ BEGIN:
 			}
 		}
 
-		key := namespace[idx:idx2]
+		mapKeyStr := namespace[idx:idx2]
+
+		if useBaseline {
+			key = appendNamespaceKey(baseNs, namespace[:idx2+1])
+			if v.fieldWasSubmitted(key) {
+				useBaseline = false
+			} else if baseKind == reflect.Map && baseCurrent.IsValid() {
+				baseCurrent = v.mapIndexByStringKey(baseCurrent, mapKeyStr)
+				baseCurrent, baseKind, _ = v.ExtractType(baseCurrent)
+				baseNs = key
+			} else {
+				useBaseline = false
+			}
+		}
 
 		switch current.Type().Key().Kind() {
 		case reflect.Int:
-			i, _ := strconv.Atoi(key)
+			i, _ := strconv.Atoi(mapKeyStr)
 			val = current.MapIndex(reflect.ValueOf(i))
 			namespace = namespace[endIdx+1:]
 
 		case reflect.Int8:
-			i, _ := strconv.ParseInt(key, 10, 8)
+			i, _ := strconv.ParseInt(mapKeyStr, 10, 8)
 			val = current.MapIndex(reflect.ValueOf(int8(i)))
 			namespace = namespace[endIdx+1:]
 
 		case reflect.Int16:
-			i, _ := strconv.ParseInt(key, 10, 16)
+			i, _ := strconv.ParseInt(mapKeyStr, 10, 16)
 			val = current.MapIndex(reflect.ValueOf(int16(i)))
 			namespace = namespace[endIdx+1:]
 
 		case reflect.Int32:
-			i, _ := strconv.ParseInt(key, 10, 32)
+			i, _ := strconv.ParseInt(mapKeyStr, 10, 32)
 			val = current.MapIndex(reflect.ValueOf(int32(i)))
 			namespace = namespace[endIdx+1:]
 
 		case reflect.Int64:
-			i, _ := strconv.ParseInt(key, 10, 64)
+			i, _ := strconv.ParseInt(mapKeyStr, 10, 64)
 			val = current.MapIndex(reflect.ValueOf(i))
 			namespace = namespace[endIdx+1:]
 
 		case reflect.Uint:
-			i, _ := strconv.ParseUint(key, 10, 0)
+			i, _ := strconv.ParseUint(mapKeyStr, 10, 0)
 			val = current.MapIndex(reflect.ValueOf(uint(i)))
 			namespace = namespace[endIdx+1:]
 
 		case reflect.Uint8:
-			i, _ := strconv.ParseUint(key, 10, 8)
+			i, _ := strconv.ParseUint(mapKeyStr, 10, 8)
 			val = current.MapIndex(reflect.ValueOf(uint8(i)))
 			namespace = namespace[endIdx+1:]
 
 		case reflect.Uint16:
-			i, _ := strconv.ParseUint(key, 10, 16)
+			i, _ := strconv.ParseUint(mapKeyStr, 10, 16)
 			val = current.MapIndex(reflect.ValueOf(uint16(i)))
 			namespace = namespace[endIdx+1:]
 
 		case reflect.Uint32:
-			i, _ := strconv.ParseUint(key, 10, 32)
+			i, _ := strconv.ParseUint(mapKeyStr, 10, 32)
 			val = current.MapIndex(reflect.ValueOf(uint32(i)))
 			namespace = namespace[endIdx+1:]
 
 		case reflect.Uint64:
-			i, _ := strconv.ParseUint(key, 10, 64)
+			i, _ := strconv.ParseUint(mapKeyStr, 10, 64)
 			val = current.MapIndex(reflect.ValueOf(i))
 			namespace = namespace[endIdx+1:]
 
 		case reflect.Float32:
-			f, _ := strconv.ParseFloat(key, 32)
+			f, _ := strconv.ParseFloat(mapKeyStr, 32)
 			val = current.MapIndex(reflect.ValueOf(float32(f)))
 			namespace = namespace[endIdx+1:]
 
 		case reflect.Float64:
-			f, _ := strconv.ParseFloat(key, 64)
+			f, _ := strconv.ParseFloat(mapKeyStr, 64)
 			val = current.MapIndex(reflect.ValueOf(f))
 			namespace = namespace[endIdx+1:]
 
 		case reflect.Bool:
-			b, _ := strconv.ParseBool(key)
+			b, _ := strconv.ParseBool(mapKeyStr)
 			val = current.MapIndex(reflect.ValueOf(b))
 			namespace = namespace[endIdx+1:]
 
 		// reflect.Type = string
 		default:
-			val = current.MapIndex(reflect.ValueOf(key))
+			val = current.MapIndex(reflect.ValueOf(mapKeyStr))
 			namespace = namespace[endIdx+1:]
 		}
 
@@ -245,6 +306,79 @@ BEGIN:
 	// return found=false instead of panicking to handle cases like ValidateMap
 	// where cross-field validators (required_if, etc.) can't navigate non-struct parents
 	return
+}
+
+// fieldWasSubmitted reports whether the field identified by key was included in a partial
+// validation request. key is an absolute struct namespace, matching the entries populated by
+// StructPartial(Ctx).
+func (v *validate) fieldWasSubmitted(key []byte) bool {
+	if !v.isPartial || v.includeExclude == nil {
+		return true
+	}
+	_, ok := v.includeExclude[string(key)]
+	return ok
+}
+
+// appendNamespaceKey joins a parent namespace (without a trailing separator) with the next
+// segment, e.g. ("Order.Billing", "Notes") -> "Order.Billing.Notes" and
+// ("Order.Items", "[0].Plan") -> "Order.Items[0].Plan".
+func appendNamespaceKey(parentNs []byte, segment string) []byte {
+	out := append([]byte(nil), parentNs...)
+	if len(out) > 0 {
+		if segment != "" && segment[0] != leftBracket[0] {
+			out = append(out, '.')
+		}
+	}
+	return append(out, segment...)
+}
+
+// trimTrailingSeparator removes a single trailing namespace separator.
+func trimTrailingSeparator(ns []byte) []byte {
+	if len(ns) > 0 && ns[len(ns)-1] == '.' {
+		return ns[:len(ns)-1]
+	}
+	return ns
+}
+
+// mapIndexByStringKey looks up a map value using the string form of the key, parsing it for
+// numeric key kinds. It returns an invalid reflect.Value when the key is absent.
+func (v *validate) mapIndexByStringKey(m reflect.Value, key string) reflect.Value {
+	var mapKey reflect.Value
+
+	switch m.Type().Key().Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		i, _ := strconv.ParseInt(key, 10, 64)
+		mapKey = reflect.ValueOf(i).Convert(m.Type().Key())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		i, _ := strconv.ParseUint(key, 10, 64)
+		mapKey = reflect.ValueOf(i).Convert(m.Type().Key())
+	case reflect.Float32, reflect.Float64:
+		f, _ := strconv.ParseFloat(key, 64)
+		mapKey = reflect.ValueOf(f).Convert(m.Type().Key())
+	case reflect.Bool:
+		b, _ := strconv.ParseBool(key)
+		mapKey = reflect.ValueOf(b)
+	default:
+		mapKey = reflect.ValueOf(key)
+	}
+
+	return m.MapIndex(mapKey)
+}
+
+// getStructFieldOKWithoutBaseline runs a namespace lookup without consulting a baseline record.
+// It is used by call sites outside of a partial-with-baseline validation run.
+func (v *validate) getStructFieldOKWithoutBaseline(val reflect.Value, namespace string) (reflect.Value, reflect.Kind, bool, bool) {
+	return v.getStructFieldOKInternal(val, reflect.Value{}, nil, namespace)
+}
+
+// getBaselineFieldOK resolves a value already located within the baseline record. Baseline values
+// are never partial, so the lookup runs as a plain one regardless of v.hasBaseline.
+func (v *validate) getBaselineFieldOK(base reflect.Value) (reflect.Value, reflect.Kind, bool, bool) {
+	current, kind, nullable := v.ExtractType(base)
+	if kind == reflect.Invalid {
+		return current, kind, nullable, false
+	}
+	return current, kind, nullable, true
 }
 
 // asInt returns the parameter as an int64

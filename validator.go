@@ -18,6 +18,7 @@ type validate struct {
 	includeExclude map[string]struct{} // reset only if StructPartial or StructExcept are called, no need otherwise
 	ffn            FilterFunc
 	slflParent     reflect.Value // StructLevel & FieldLevel
+	slflBaseParent reflect.Value // baseline counterpart of slflParent, used by partial validation with an existing record
 	slCurrent      reflect.Value // StructLevel & FieldLevel
 	flField        reflect.Value // StructLevel & FieldLevel
 	cf             *cField       // StructLevel & FieldLevel
@@ -28,10 +29,38 @@ type validate struct {
 	fldIsPointer   bool          // StructLevel & FieldLevel
 	isPartial      bool
 	hasExcludes    bool
+	hasBaseline    bool   // whether an existing record baseline was provided, StructPartialWithBaseline(Ctx) only
+	parentStructNs []byte // structNs of slflParent while a field tag is running
 }
 
-// parent and current will be the same the first run of validateStruct
-func (v *validate) validateStruct(ctx context.Context, parent reflect.Value, current reflect.Value, typ reflect.Type, ns []byte, structNs []byte, ct *cTag) {
+// setFieldLevelState captures the context field-level validators rely on. When a baseline is
+// present it also threads the baseline counterpart of parent along, so cross-field rules can
+// distinguish a field that was not submitted from one submitted with its zero value. structNs is
+// the current field's namespace, from which the parent struct namespace is derived.
+func (v *validate) setFieldLevelState(parent, baseParent reflect.Value, cf *cField, ct *cTag, structNs []byte) {
+	v.slflParent = parent
+	v.slflBaseParent = baseParent
+	v.cf = cf
+	v.ct = ct
+	if v.hasBaseline && len(cf.name) > 0 {
+		parentStructNs := structNs
+		suffix := len(cf.name)
+		if len(parentStructNs) >= suffix && string(parentStructNs[len(parentStructNs)-suffix:]) == cf.name {
+			parentStructNs = parentStructNs[:len(parentStructNs)-suffix]
+			if len(parentStructNs) > 0 && parentStructNs[len(parentStructNs)-1] == '.' {
+				parentStructNs = parentStructNs[:len(parentStructNs)-1]
+			}
+		}
+		v.parentStructNs = parentStructNs
+		return
+	}
+	v.parentStructNs = structNs
+}
+
+// parent and current will be the same the first run of validateStruct.
+// baseParent and baseCurrent are the counterparts within the baseline record; they are invalid
+// reflect.Values when no baseline was provided.
+func (v *validate) validateStruct(ctx context.Context, parent, baseParent, current, baseCurrent reflect.Value, typ reflect.Type, ns []byte, structNs []byte, ct *cTag) {
 	cs, ok := v.v.structCache.Get(typ)
 	if !ok {
 		cs = v.v.extractStructCache(current, typ.Name())
@@ -69,7 +98,12 @@ func (v *validate) validateStruct(ctx context.Context, parent reflect.Value, cur
 				}
 			}
 
-			v.traverseField(ctx, current, current.Field(f.idx), ns, structNs, f, f.cTags)
+			var baseField reflect.Value
+			if v.hasBaseline && baseCurrent.IsValid() && baseCurrent.Kind() == reflect.Struct {
+				baseField = baseCurrent.Field(f.idx)
+			}
+
+			v.traverseField(ctx, current, baseCurrent, current.Field(f.idx), baseField, ns, structNs, f, f.cTags)
 		}
 	}
 
@@ -78,6 +112,7 @@ func (v *validate) validateStruct(ctx context.Context, parent reflect.Value, cur
 	// calling the next iteration of validateStruct called from traverseField.
 	if cs.fn != nil {
 		v.slflParent = parent
+		v.slflBaseParent = baseParent
 		v.slCurrent = current
 		v.ns = ns
 		v.actualNs = structNs
@@ -87,11 +122,17 @@ func (v *validate) validateStruct(ctx context.Context, parent reflect.Value, cur
 }
 
 // traverseField validates any field, be it a struct or single field, ensures it's validity and passes it along to be validated via it's tag options
-func (v *validate) traverseField(ctx context.Context, parent reflect.Value, current reflect.Value, ns []byte, structNs []byte, cf *cField, ct *cTag) {
+func (v *validate) traverseField(ctx context.Context, parent, baseParent, current, baseCurrent reflect.Value, ns []byte, structNs []byte, cf *cField, ct *cTag) {
 	var typ reflect.Type
 	var kind reflect.Kind
 
 	current, kind, v.fldIsPointer = v.extractTypeInternal(current, false)
+
+	// keep the baseline in sync with the dereferencing done above so cross-field rules read the
+	// same underlying value the tag rules would have seen.
+	if v.hasBaseline && baseCurrent.IsValid() {
+		baseCurrent, _, _ = v.extractTypeInternal(baseCurrent, false)
+	}
 
 	var isNestedStruct bool
 
@@ -182,6 +223,9 @@ func (v *validate) traverseField(ctx context.Context, parent reflect.Value, curr
 
 	typ = current.Type()
 
+	v.setFieldLevelState(parent, baseParent, cf, ct, structNs)
+	v.flField = current
+
 OUTER:
 	for {
 		if ct == nil || !ct.hasTag || (isNestedStruct && len(cf.name) == 0) {
@@ -198,7 +242,7 @@ OUTER:
 					structNs = append(append(structNs, cf.name...), '.')
 				}
 
-				v.validateStruct(ctx, parent, current, typ, ns, structNs, ct)
+				v.validateStruct(ctx, parent, baseParent, current, baseCurrent, typ, ns, structNs, ct)
 			}
 			return
 		}
@@ -220,17 +264,14 @@ OUTER:
 					structNs = append(append(structNs, cf.name...), '.')
 				}
 
-				v.validateStruct(ctx, parent, current, typ, ns, structNs, ct)
+				v.validateStruct(ctx, parent, baseParent, current, baseCurrent, typ, ns, structNs, ct)
 			}
 			return
 
 		case typeOmitEmpty:
 
 			// set Field Level fields
-			v.slflParent = parent
-			v.flField = current
-			v.cf = cf
-			v.ct = ct
+			v.setFieldLevelState(parent, baseParent, cf, ct, structNs)
 
 			if !hasValue(v) {
 				return
@@ -240,10 +281,7 @@ OUTER:
 			continue
 
 		case typeOmitZero:
-			v.slflParent = parent
-			v.flField = current
-			v.cf = cf
-			v.ct = ct
+			v.setFieldLevelState(parent, baseParent, cf, ct, structNs)
 
 			if !hasNotZeroValue(v) {
 				return
@@ -253,10 +291,7 @@ OUTER:
 			continue
 
 		case typeOmitNil:
-			v.slflParent = parent
-			v.flField = current
-			v.cf = cf
-			v.ct = ct
+			v.setFieldLevelState(parent, baseParent, cf, ct, structNs)
 
 			switch field := v.Field(); field.Kind() {
 			case reflect.Slice, reflect.Map, reflect.Ptr, reflect.Interface, reflect.Chan, reflect.Func:
@@ -307,7 +342,13 @@ OUTER:
 
 						reusableCF.altName = string(v.misc)
 					}
-					v.traverseField(ctx, parent, current.Index(i), ns, structNs, reusableCF, ct)
+
+					var baseElem reflect.Value
+					if v.hasBaseline && baseCurrent.IsValid() && baseCurrent.Kind() == kind && i < baseCurrent.Len() {
+						baseElem = baseCurrent.Index(i)
+					}
+
+					v.traverseField(ctx, parent, baseParent, current.Index(i), baseElem, ns, structNs, reusableCF, ct)
 				}
 
 			case reflect.Map:
@@ -337,10 +378,14 @@ OUTER:
 					}
 
 					if ct != nil && ct.typeof == typeKeys && ct.keys != nil {
-						v.traverseField(ctx, parent, key, ns, structNs, reusableCF, ct.keys)
+						v.traverseField(ctx, parent, baseParent, key, reflect.Value{}, ns, structNs, reusableCF, ct.keys)
 						// can be nil when just keys being validated
 						if ct.next != nil {
-							v.traverseField(ctx, parent, current.MapIndex(key), ns, structNs, reusableCF, ct.next)
+							var baseVal reflect.Value
+							if v.hasBaseline && baseCurrent.IsValid() && baseCurrent.Kind() == reflect.Map {
+								baseVal = baseCurrent.MapIndex(key)
+							}
+							v.traverseField(ctx, parent, baseParent, current.MapIndex(key), baseVal, ns, structNs, reusableCF, ct.next)
 						} else {
 							// Struct fallback when map values are structs
 							val := current.MapIndex(key)
@@ -348,14 +393,26 @@ OUTER:
 							case reflect.Ptr:
 								if val.Elem().Kind() == reflect.Struct {
 									// Dive into the struct so its own tags run
-									v.traverseField(ctx, parent, val, ns, structNs, reusableCF, nil)
+									var baseVal reflect.Value
+									if v.hasBaseline && baseCurrent.IsValid() && baseCurrent.Kind() == reflect.Map {
+										baseVal = baseCurrent.MapIndex(key)
+									}
+									v.traverseField(ctx, parent, baseParent, val, baseVal, ns, structNs, reusableCF, nil)
 								}
 							case reflect.Struct:
-								v.traverseField(ctx, parent, val, ns, structNs, reusableCF, nil)
+								var baseVal reflect.Value
+								if v.hasBaseline && baseCurrent.IsValid() && baseCurrent.Kind() == reflect.Map {
+									baseVal = baseCurrent.MapIndex(key)
+								}
+								v.traverseField(ctx, parent, baseParent, val, baseVal, ns, structNs, reusableCF, nil)
 							}
 						}
 					} else {
-						v.traverseField(ctx, parent, current.MapIndex(key), ns, structNs, reusableCF, ct)
+						var baseVal reflect.Value
+						if v.hasBaseline && baseCurrent.IsValid() && baseCurrent.Kind() == reflect.Map {
+							baseVal = baseCurrent.MapIndex(key)
+						}
+						v.traverseField(ctx, parent, baseParent, current.MapIndex(key), baseVal, ns, structNs, reusableCF, ct)
 					}
 				}
 
@@ -373,10 +430,7 @@ OUTER:
 
 			for {
 				// set Field Level fields
-				v.slflParent = parent
-				v.flField = current
-				v.cf = cf
-				v.ct = ct
+				v.setFieldLevelState(parent, baseParent, cf, ct, structNs)
 
 				if ct.fn(ctx, v) {
 					if ct.isBlockEnd {
@@ -466,10 +520,7 @@ OUTER:
 		default:
 
 			// set Field Level fields
-			v.slflParent = parent
-			v.flField = current
-			v.cf = cf
-			v.ct = ct
+			v.setFieldLevelState(parent, baseParent, cf, ct, structNs)
 
 			if !ct.fn(ctx, v) {
 				v.str1 = appendAltName(ns, cf.altName)

@@ -256,6 +256,18 @@ type TestPartial struct {
 	}
 }
 
+// TestPartialBaselineBilling models a PATCH payload: Plan is the submitted field while its
+// cross-field rule reads Note, which the client did not include in the request.
+type TestPartialBaselineBilling struct {
+	Plan string `validate:"excluded_unless=Note legacy"`
+	Note string
+}
+
+type TestPartialBaseline struct {
+	Billing TestPartialBaselineBilling
+	Items   []*TestPartialBaselineBilling `validate:"dive"`
+}
+
 type TestStruct struct {
 	String string `validate:"required" json:"StringVal"`
 }
@@ -1121,6 +1133,106 @@ func TestStructPartial(t *testing.T) {
 	errs = validate.StructPartial(composedUnnamedStruct, "TestStruct.String")
 	NotEqual(t, errs, nil)
 	AssertError(t, errs, "TestStruct.String", "TestStruct.String", "String", "String", "required")
+
+	// PATCH partial update with an existing record as baseline. A field that was not submitted
+	// must be read from the baseline for cross-field rules, while a submitted zero value is still
+	// validated against the payload. Nested structs and dive follow the same rule and error
+	// namespaces stay identical to StructPartial.
+	baselineRecord := &TestPartialBaseline{
+		Billing: TestPartialBaselineBilling{Plan: "free", Note: "legacy"},
+		Items: []*TestPartialBaselineBilling{
+			{Plan: "free", Note: "legacy"},
+			{Plan: "free", Note: "legacy"},
+		},
+	}
+
+	// only Plan is submitted; the unsubmitted Note carries its zero value in the payload
+	patchRecord := &TestPartialBaseline{
+		Billing: TestPartialBaselineBilling{Plan: "free", Note: ""},
+	}
+
+	// plain StructPartial reads the unsubmitted Note as "" and fails
+	errs = validate.StructPartial(patchRecord, "Billing.Plan")
+	NotEqual(t, errs, nil)
+	AssertError(t, errs, "TestPartialBaseline.Billing.Plan", "TestPartialBaseline.Billing.Plan", "Plan", "Plan", "excluded_unless")
+
+	// with the baseline, Note resolves to "legacy" and the same payload validates
+	errs = validate.StructPartialWithBaseline(patchRecord, baselineRecord, "Billing.Plan")
+	Equal(t, errs, nil)
+
+	errs = validate.StructPartialWithBaselineCtx(context.Background(), patchRecord, baselineRecord, "Billing.Plan")
+	Equal(t, errs, nil)
+
+	// a submitted zero value is still judged against the payload, not the baseline
+	submittedZero := &TestPartialBaseline{
+		Billing: TestPartialBaselineBilling{Plan: "free", Note: ""},
+	}
+	errs = validate.StructPartialWithBaseline(submittedZero, baselineRecord, "Billing.Plan", "Billing.Note")
+	NotEqual(t, errs, nil)
+	AssertError(t, errs, "TestPartialBaseline.Billing.Plan", "TestPartialBaseline.Billing.Plan", "Plan", "Plan", "excluded_unless")
+
+	// a submitted non-zero value that violates the rule is reported on the same namespace
+	submittedValue := &TestPartialBaseline{
+		Billing: TestPartialBaselineBilling{Plan: "free", Note: "changed"},
+	}
+	errs = validate.StructPartialWithBaseline(submittedValue, baselineRecord, "Billing.Plan", "Billing.Note")
+	NotEqual(t, errs, nil)
+	AssertError(t, errs, "TestPartialBaseline.Billing.Plan", "TestPartialBaseline.Billing.Plan", "Plan", "Plan", "excluded_unless")
+
+	// dive: unsubmitted fields of an included slice element read from the baseline
+	divePatch := &TestPartialBaseline{
+		Items: []*TestPartialBaselineBilling{{Plan: "free", Note: ""}, nil},
+	}
+	errs = validate.StructPartial(divePatch, "Items[0].Plan")
+	NotEqual(t, errs, nil)
+	AssertError(t, errs, "TestPartialBaseline.Items[0].Plan", "TestPartialBaseline.Items[0].Plan", "Plan", "Plan", "excluded_unless")
+
+	errs = validate.StructPartialWithBaseline(divePatch, baselineRecord, "Items[0].Plan")
+	Equal(t, errs, nil)
+
+	// dive: an element whose Note is explicitly submitted is still judged on that submitted value
+	diveSubmitted := &TestPartialBaseline{
+		Items: []*TestPartialBaselineBilling{nil, {Plan: "free", Note: "changed"}},
+	}
+	errs = validate.StructPartialWithBaseline(diveSubmitted, baselineRecord, "Items[1].Plan", "Items[1].Note")
+	NotEqual(t, errs, nil)
+	AssertError(t, errs, "TestPartialBaseline.Items[1].Plan", "TestPartialBaseline.Items[1].Plan", "Plan", "Plan", "excluded_unless")
+
+	// pointer records are supported as well
+	baselinePtr := &TestPartialBaseline{
+		Billing: TestPartialBaselineBilling{Plan: "free", Note: "legacy"},
+	}
+	errs = validate.StructPartialWithBaseline(patchRecord, baselinePtr, "Billing.Plan")
+	Equal(t, errs, nil)
+
+	// a baseline of a different type is reported as an InvalidValidationError
+	invalidBaselineErr := validate.StructPartialWithBaseline(patchRecord, &TestPartial{}, "Billing.Plan")
+	NotEqual(t, invalidBaselineErr, nil)
+	_, isInvalid := invalidBaselineErr.(*InvalidValidationError)
+	Equal(t, isInvalid, true)
+
+	// a nil baseline struct pointer must not panic; the missing baseline simply means the
+	// payload value is used, so the unsubmitted field behaves like a plain StructPartial
+	type partialBaselinePointer struct {
+		Billing *TestPartialBaselineBilling
+	}
+	nilBaseline := &partialBaselinePointer{Billing: nil}
+	pointerPatch := &partialBaselinePointer{Billing: &TestPartialBaselineBilling{Plan: "free", Note: ""}}
+	errs = validate.StructPartialWithBaseline(pointerPatch, nilBaseline, "Billing.Plan")
+	NotEqual(t, errs, nil)
+	AssertError(t, errs, "partialBaselinePointer.Billing.Plan", "partialBaselinePointer.Billing.Plan", "Plan", "Plan", "excluded_unless")
+
+	// a baseline slice shorter than the payload must not panic either; elements beyond the
+	// baseline length fall back to the payload value
+	shortBaseline := &TestPartialBaseline{
+		Items: []*TestPartialBaselineBilling{{Plan: "free", Note: "legacy"}},
+	}
+	longerPatch := &TestPartialBaseline{
+		Items: []*TestPartialBaselineBilling{{Plan: "free", Note: ""}, {Plan: "free", Note: ""}},
+	}
+	errs = validate.StructPartialWithBaseline(longerPatch, shortBaseline, "Items[0].Plan", "Items[1].Plan")
+	NotEqual(t, errs, nil)
+	AssertError(t, errs, "TestPartialBaseline.Items[1].Plan", "TestPartialBaseline.Items[1].Plan", "Plan", "Plan", "excluded_unless")
 }
 
 func TestCrossStructLteFieldValidation(t *testing.T) {
@@ -2208,125 +2320,125 @@ func TestCrossNamespaceFieldValidation(t *testing.T) {
 		v: vd,
 	}
 
-	current, kind, _, ok := v.getStructFieldOKInternal(val, "Inner.CreatedAt")
+	current, kind, _, ok := v.getStructFieldOKWithoutBaseline(val, "Inner.CreatedAt")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.Struct)
 	tm, ok := current.Interface().(time.Time)
 	Equal(t, ok, true)
 	Equal(t, tm, now)
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.Slice[1]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.Slice[1]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	_, _, _, ok = v.getStructFieldOKInternal(val, "Inner.CrazyNonExistantField")
+	_, _, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.CrazyNonExistantField")
 	Equal(t, ok, false)
 
-	_, _, _, ok = v.getStructFieldOKInternal(val, "Inner.Slice[101]")
+	_, _, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.Slice[101]")
 	Equal(t, ok, false)
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.Map[key3]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.Map[key3]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val3")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapMap[key2][key2-1]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapMap[key2][key2-1]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapStructs[key2].Name")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapStructs[key2].Name")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "name2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapMapStruct[key3][key3-1].Name")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapMapStruct[key3][key3-1].Name")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "name3")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.SliceSlice[2][0]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.SliceSlice[2][0]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "7")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.SliceSliceStruct[2][1].Name")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.SliceSliceStruct[2][1].Name")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "name8")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.SliceMap[1][key5]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.SliceMap[1][key5]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val5")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapSlice[key3][2]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapSlice[key3][2]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "9")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapInt[2]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapInt[2]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapInt8[2]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapInt8[2]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapInt16[2]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapInt16[2]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapInt32[2]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapInt32[2]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapInt64[2]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapInt64[2]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapUint[2]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapUint[2]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapUint8[2]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapUint8[2]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapUint16[2]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapUint16[2]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapUint32[2]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapUint32[2]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapUint64[2]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapUint64[2]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapFloat32[3.03]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapFloat32[3.03]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val3")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapFloat64[2.02]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapFloat64[2.02]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val2")
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.MapBool[true]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.MapBool[true]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.String)
 	Equal(t, current.String(), "val1")
@@ -2352,13 +2464,13 @@ func TestCrossNamespaceFieldValidation(t *testing.T) {
 
 	val = reflect.ValueOf(test)
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.SliceStructs[2]")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.SliceStructs[2]")
 	Equal(t, ok, true)
 	Equal(t, kind, reflect.Ptr)
 	Equal(t, current.String(), "<*validator.SliceStruct Value>")
 	Equal(t, current.IsNil(), true)
 
-	current, kind, _, ok = v.getStructFieldOKInternal(val, "Inner.SliceStructs[2].Name")
+	current, kind, _, ok = v.getStructFieldOKWithoutBaseline(val, "Inner.SliceStructs[2].Name")
 	Equal(t, ok, false)
 	Equal(t, kind, reflect.Ptr)
 	Equal(t, current.String(), "<*validator.SliceStruct Value>")
@@ -2366,7 +2478,7 @@ func TestCrossNamespaceFieldValidation(t *testing.T) {
 
 	// Test that invalid namespace on primitive type returns found=false instead of panicking
 	// This enables cross-field validators like required_if to work with ValidateMap
-	_, kind, _, ok = v.getStructFieldOKInternal(reflect.ValueOf(1), "crazyinput")
+	_, kind, _, ok = v.getStructFieldOKWithoutBaseline(reflect.ValueOf(1), "crazyinput")
 	Equal(t, ok, false)
 	Equal(t, kind, reflect.Int)
 }

@@ -370,7 +370,7 @@ func (v *Validate) StructCtx(ctx context.Context, s interface{}) (err error) {
 	vd.isPartial = false
 	// vd.hasExcludes = false // only need to reset in StructPartial and StructExcept
 
-	vd.validateStruct(ctx, top, val, val.Type(), vd.ns[0:0], vd.actualNs[0:0], nil)
+	vd.validateStruct(ctx, top, reflect.Value{}, val, reflect.Value{}, val.Type(), vd.ns[0:0], vd.actualNs[0:0], nil)
 
 	if len(vd.errs) > 0 {
 		err = vd.errs
@@ -416,7 +416,7 @@ func (v *Validate) StructFilteredCtx(ctx context.Context, s interface{}, fn Filt
 	vd.ffn = fn
 	// vd.hasExcludes = false // only need to reset in StructPartial and StructExcept
 
-	vd.validateStruct(ctx, top, val, val.Type(), vd.ns[0:0], vd.actualNs[0:0], nil)
+	vd.validateStruct(ctx, top, reflect.Value{}, val, reflect.Value{}, val.Type(), vd.ns[0:0], vd.actualNs[0:0], nil)
 
 	if len(vd.errs) > 0 {
 		err = vd.errs
@@ -468,41 +468,9 @@ func (v *Validate) StructPartialCtx(ctx context.Context, s interface{}, fields .
 	typ := val.Type()
 	name := typ.Name()
 
-	for _, k := range fields {
-		flds := strings.Split(k, namespaceSeparator)
-		if len(flds) > 0 {
-			vd.misc = append(vd.misc[0:0], name...)
-			// Don't append empty name for unnamed structs
-			if len(vd.misc) != 0 {
-				vd.misc = append(vd.misc, '.')
-			}
+	vd.buildIncludeExclude(name, fields)
 
-			for _, s := range flds {
-				idx := strings.Index(s, leftBracket)
-
-				if idx != -1 {
-					for idx != -1 {
-						vd.misc = append(vd.misc, s[:idx]...)
-						vd.includeExclude[string(vd.misc)] = struct{}{}
-
-						idx2 := strings.Index(s, rightBracket)
-						idx2++
-						vd.misc = append(vd.misc, s[idx:idx2]...)
-						vd.includeExclude[string(vd.misc)] = struct{}{}
-						s = s[idx2:]
-						idx = strings.Index(s, leftBracket)
-					}
-				} else {
-					vd.misc = append(vd.misc, s...)
-					vd.includeExclude[string(vd.misc)] = struct{}{}
-				}
-
-				vd.misc = append(vd.misc, '.')
-			}
-		}
-	}
-
-	vd.validateStruct(ctx, top, val, typ, vd.ns[0:0], vd.actualNs[0:0], nil)
+	vd.validateStruct(ctx, top, reflect.Value{}, val, reflect.Value{}, typ, vd.ns[0:0], vd.actualNs[0:0], nil)
 
 	if len(vd.errs) > 0 {
 		err = vd.errs
@@ -512,6 +480,48 @@ func (v *Validate) StructPartialCtx(ctx context.Context, s interface{}, fields .
 	v.pool.Put(vd)
 
 	return
+}
+
+// buildIncludeExclude populates vd.includeExclude with the absolute struct namespaces covered by
+// fields, which may use the namespaced syntax supported by StructPartial and StructExcept.
+func (v *validate) buildIncludeExclude(name string, fields []string) {
+	misc := v.misc[0:0]
+
+	for _, k := range fields {
+		flds := strings.Split(k, namespaceSeparator)
+		if len(flds) > 0 {
+			misc = append(misc[0:0], name...)
+			// Don't append empty name for unnamed structs
+			if len(misc) != 0 {
+				misc = append(misc, '.')
+			}
+
+			for _, s := range flds {
+				idx := strings.Index(s, leftBracket)
+
+				if idx != -1 {
+					for idx != -1 {
+						misc = append(misc, s[:idx]...)
+						v.includeExclude[string(misc)] = struct{}{}
+
+						idx2 := strings.Index(s, rightBracket)
+						idx2++
+						misc = append(misc, s[idx:idx2]...)
+						v.includeExclude[string(misc)] = struct{}{}
+						s = s[idx2:]
+						idx = strings.Index(s, leftBracket)
+					}
+				} else {
+					misc = append(misc, s...)
+					v.includeExclude[string(misc)] = struct{}{}
+				}
+
+				misc = append(misc, '.')
+			}
+		}
+	}
+
+	v.misc = misc
 }
 
 // StructExcept validates all fields except the ones passed in.
@@ -566,7 +576,73 @@ func (v *Validate) StructExceptCtx(ctx context.Context, s interface{}, fields ..
 		vd.includeExclude[string(vd.misc)] = struct{}{}
 	}
 
-	vd.validateStruct(ctx, top, val, typ, vd.ns[0:0], vd.actualNs[0:0], nil)
+	vd.validateStruct(ctx, top, reflect.Value{}, val, reflect.Value{}, typ, vd.ns[0:0], vd.actualNs[0:0], nil)
+
+	if len(vd.errs) > 0 {
+		err = vd.errs
+		vd.errs = nil
+	}
+
+	v.pool.Put(vd)
+
+	return
+}
+
+// StructPartialWithBaseline behaves like StructPartial but keeps an existing record as the baseline
+// for partial updates, e.g. a PATCH request that only carries the changed fields.
+//
+// Fields listed in fields are validated against s exactly as StructPartial does, including when
+// they are submitted with their zero value. Fields not listed are treated as not submitted: when a
+// cross-field rule (such as excluded_unless or required_if) reads one of them, the value is taken
+// from baseline instead of the zero value present in s, and no error is ever reported for a field
+// that was not submitted.
+//
+// baseline must be the same struct type as s (a pointer is accepted); it is read only and is not
+// modified. Nested structs, slices, maps and dive follow the same rule, and the returned error
+// namespaces are identical to StructPartial's.
+func (v *Validate) StructPartialWithBaseline(s, baseline interface{}, fields ...string) error {
+	return v.StructPartialWithBaselineCtx(context.Background(), s, baseline, fields...)
+}
+
+// StructPartialWithBaselineCtx is the context.Context aware version of StructPartialWithBaseline.
+func (v *Validate) StructPartialWithBaselineCtx(ctx context.Context, s, baseline interface{}, fields ...string) (err error) {
+	val := reflect.ValueOf(s)
+	top := val
+
+	if val.Kind() == reflect.Ptr && !val.IsNil() {
+		val = val.Elem()
+	}
+
+	if val.Kind() != reflect.Struct || val.Type().ConvertibleTo(timeType) {
+		return &InvalidValidationError{Type: reflect.TypeOf(s)}
+	}
+
+	baseVal := reflect.ValueOf(baseline)
+	if baseVal.Kind() == reflect.Ptr && !baseVal.IsNil() {
+		baseVal = baseVal.Elem()
+	}
+
+	if !baseVal.IsValid() || baseVal.Kind() != reflect.Struct || baseVal.Type() != val.Type() {
+		return &InvalidValidationError{Type: reflect.TypeOf(baseline)}
+	}
+
+	// good to validate
+	vd := v.pool.Get().(*validate)
+	vd.top = top
+	vd.isPartial = true
+	vd.ffn = nil
+	vd.hasExcludes = false
+	vd.hasBaseline = true
+	vd.includeExclude = make(map[string]struct{})
+
+	typ := val.Type()
+	name := typ.Name()
+
+	vd.buildIncludeExclude(name, fields)
+
+	vd.validateStruct(ctx, top, baseVal, val, baseVal, typ, vd.ns[0:0], vd.actualNs[0:0], nil)
+
+	vd.hasBaseline = false
 
 	if len(vd.errs) > 0 {
 		err = vd.errs
@@ -620,7 +696,7 @@ func (v *Validate) VarCtx(ctx context.Context, field interface{}, tag string) (e
 	vd := v.pool.Get().(*validate)
 	vd.top = val
 	vd.isPartial = false
-	vd.traverseField(ctx, val, val, vd.ns[0:0], vd.actualNs[0:0], defaultCField, ctag)
+	vd.traverseField(ctx, val, reflect.Value{}, val, reflect.Value{}, vd.ns[0:0], vd.actualNs[0:0], defaultCField, ctag)
 
 	if len(vd.errs) > 0 {
 		err = vd.errs
@@ -672,7 +748,7 @@ func (v *Validate) VarWithValueCtx(ctx context.Context, field interface{}, other
 	vd := v.pool.Get().(*validate)
 	vd.top = otherVal
 	vd.isPartial = false
-	vd.traverseField(ctx, otherVal, reflect.ValueOf(field), vd.ns[0:0], vd.actualNs[0:0], defaultCField, ctag)
+	vd.traverseField(ctx, otherVal, reflect.Value{}, reflect.ValueOf(field), reflect.Value{}, vd.ns[0:0], vd.actualNs[0:0], defaultCField, ctag)
 
 	if len(vd.errs) > 0 {
 		err = vd.errs
@@ -730,7 +806,7 @@ func (v *Validate) VarWithKeyCtx(ctx context.Context, key string, field interfac
 	vd := v.pool.Get().(*validate)
 	vd.top = val
 	vd.isPartial = false
-	vd.traverseField(ctx, val, val, vd.ns[0:0], vd.actualNs[0:0], cField, ctag)
+	vd.traverseField(ctx, val, reflect.Value{}, val, reflect.Value{}, vd.ns[0:0], vd.actualNs[0:0], cField, ctag)
 
 	if len(vd.errs) > 0 {
 		err = vd.errs
